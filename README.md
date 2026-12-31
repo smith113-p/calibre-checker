@@ -1,0 +1,82 @@
+# Calibre Checker
+
+Userscript that shows whether the book on the current page is already in your
+calibre library, by querying the calibre content server (default
+`http://desktop:9090`). It checks every library listed by the server.
+
+## Supported sites
+
+**Smashwords**
+
+- Book pages (`/books/<id>`, `/books/view/<id>`): a badge next to the title.
+- Listings (search results, author profiles, category shelves): a small badge
+  after each title.
+
+**A1AdultEbooks**
+
+- Book pages (`/ebooks/b<id>-….htm`): a badge in the title heading.
+- Cover cards on the home page, category, author and search pages, and the
+  "Title (Author)" / "Title - Author" text links in the sidebars: a small
+  badge after each title. Every book on the site is published by Fiction4All,
+  so a calibre book with the same title and publisher Fiction4All also counts
+  as a match.
+
+**Goodreads**
+
+- Book pages (`/book/show/<id>`): a badge in the title heading. Matches the
+  ISBN and a `goodreads:<id>` identifier too.
+- Search results (the newer layout) and classic lists such as author book
+  lists (`/author/list/…`), Listopia and shelves: a small badge after each
+  title. Series suffixes like "(Talistaun, #1)" are dropped before matching.
+
+**Amazon** (.ca, .com, .co.uk, .com.au)
+
+- Product pages (`/dp/<ASIN>`): a badge in the title heading.
+- Search results: a small badge under each title.
+- Matches the ASIN as calibre stores it: `mobi-asin` from Kindle files, or
+  `amazon` / `amazon_ca` / `amazon_uk` / `amazon_au` from calibre's Amazon
+  metadata source. Amazon titles include subtitles and series, for example
+  "The Master's Maid: A Billionaire, BDSM, Erotic Romance (Bought by the
+  Billionaire Book 1)". So the title without the trailing "(…)" and the part
+  before the first ":" or dash are tried as well.
+- Author store pages (`/stores/…/author/…`) are not supported yet.
+
+Listing lookups are batched, with one calibre query per library for up to 25
+books, run a few at a time. Batches are also kept under 6000 characters,
+because calibre's server rejects request lines over 8 KB. Entries added after
+the page loads (for example by infinite scroll) are picked up too, and badges
+that a page re-render removes are put back without a new lookup.
+
+To add a site, add an object to `SITES` with `matches()`, `bookPage()` and
+`listings(root)` (see the comment above the site definitions).
+
+## Install
+
+Open `calibre-checker.user.js` in Tampermonkey or Violentmonkey (or paste it
+into a new script). Allow the cross-origin request to your calibre host when
+asked.
+
+Server URL and an optional login (if the server runs with `--enable-auth`) are
+set from the userscript manager's menu.
+
+## Matching
+
+1. Identifier: `isbn:<isbn>` or `url:<the book's URL on the site>`. Green.
+2. Exact title (case-insensitive, whitespace collapsed, straight and curly
+   quotes treated as the same, see below), and an author **or** the publisher matches one
+   of the book's calibre authors or its publisher. Green. The publisher counts
+   because Smashwords books are often filed under the publisher name.
+3. Exact title only. Orange, meaning "probably".
+
+calibre's exact title search is strict about quote characters, and its regex
+search is several times slower. So a title with quotes is searched in a few
+exact spellings: all straight quotes, typographic quotes (’ inside words, ‘ “
+opening, ’ ” closing), and every apostrophe as ’. Titles that mix straight and
+curly quotes, or use ` as an apostrophe, are not found this way.
+
+Otherwise the badge is red (✗). On listings the badges are compact: ✓ / ? / ✗.
+Listing entries have no ISBN, so they match by URL or title only. Hover a
+badge to see the matches. Click it to open the book in the calibre web UI.
+
+On Smashwords book pages, which are rendered by JavaScript, the badge floats
+in the top right corner until the title heading appears.

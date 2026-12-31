@@ -1,0 +1,684 @@
+// ==UserScript==
+// @name         Calibre Checker
+// @namespace    calibre-checker
+// @version      0.6.0
+// @description  Shows whether books on the current page are already in your calibre library (via the calibre content server).
+// @match        https://www.smashwords.com/books/*
+// @match        https://www.smashwords.com/profile/view/*
+// @match        https://www.smashwords.com/shelves/*
+// @match        https://a1adultebooks.com/*
+// @match        https://www.a1adultebooks.com/*
+// @match        https://www.goodreads.com/*
+// @match        https://www.amazon.ca/*
+// @match        https://www.amazon.com/*
+// @match        https://www.amazon.co.uk/*
+// @match        https://www.amazon.com.au/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_addStyle
+// @connect      desktop
+// @connect      *
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  // ---------- Settings ----------
+
+  const DEFAULT_SERVER = "http://desktop:9090";
+  const settings = {
+    get server() { return GM_getValue("server", DEFAULT_SERVER).replace(/\/+$/, ""); },
+    get user() { return GM_getValue("user", ""); },
+    get password() { return GM_getValue("password", ""); },
+  };
+
+  GM_registerMenuCommand("Set calibre server URL", () => {
+    const value = prompt("Calibre content server URL", settings.server);
+    if (value) GM_setValue("server", value.trim());
+  });
+  GM_registerMenuCommand("Set calibre login (blank = none)", () => {
+    const user = prompt("Username (leave blank if the server has no authentication)", settings.user);
+    if (user === null) return;
+    GM_setValue("user", user.trim());
+    const password = user.trim() ? prompt("Password", "") : "";
+    if (password !== null) GM_setValue("password", password);
+  });
+
+  // ---------- Calibre content server API ----------
+
+  function getJson(path, params = {}) {
+    const url = new URL(settings.server + path);
+    for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+    return new Promise((resolve, reject) => {
+      const request = {
+        method: "GET",
+        url: url.toString(),
+        responseType: "json",
+        timeout: 30000,
+        onload: (r) => {
+          if (r.status < 200 || r.status >= 300) {
+            reject(new Error(`HTTP ${r.status} from ${url}`));
+            return;
+          }
+          resolve(r.response ?? JSON.parse(r.responseText));
+        },
+        onerror: () => reject(new Error(`Could not reach ${settings.server}`)),
+        ontimeout: () => reject(new Error(`Timed out reaching ${settings.server}`)),
+      };
+      if (settings.user) {
+        request.user = settings.user;
+        request.password = settings.password;
+      }
+      GM_xmlhttpRequest(request);
+    });
+  }
+
+  let librariesPromise;
+  function libraries() {
+    librariesPromise ??= getJson("/ajax/library-info").then((info) =>
+      Object.entries(info.library_map).map(([id, name]) => ({ id, name })));
+    return librariesPromise;
+  }
+
+  async function search(libraryId, query) {
+    const result = await getJson(`/ajax/search/${encodeURIComponent(libraryId)}`, { query, num: 1000 });
+    return result.book_ids;
+  }
+
+  async function bookMetadata(libraryId, ids) {
+    if (!ids.length) return [];
+    const data = await getJson(`/ajax/books/${encodeURIComponent(libraryId)}`, { ids: ids.join(",") });
+    return ids.map((id) => data[id] && { id, ...data[id] }).filter(Boolean);
+  }
+
+  function bookUrl(libraryId, bookId) {
+    return `${settings.server}/#book_id=${bookId}&library_id=${encodeURIComponent(libraryId)}&panel=book_details`;
+  }
+
+  // ---------- Matching ----------
+
+  /** Quote a value for calibre's search language. */
+  function quote(s) {
+    return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  }
+
+  /** Normalize names/titles for loose comparison. */
+  function norm(s) {
+    return (s ?? "")
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[\u2018\u2019`]/g, "'")
+      .replace(/[\u201c\u201d]/g, '"')
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function cleanTitle(s) {
+    return (s ?? "").replace(/\s+/g, " ").trim();
+  }
+
+  const QUOTE_CHARS = /['\u2018\u2019`"\u201c\u201d]/;
+
+  /** Regex clause for an exact title, any kind of quotes, any whitespace. Slow in calibre: avoid. */
+  function titleRegexClause(title) {
+    let rx = "";
+    for (const ch of title) {
+      if (/['\u2018\u2019`]/.test(ch)) rx += "['\u2018\u2019`]";
+      else if (/["\u201c\u201d]/.test(ch)) rx += '["\u201c\u201d]';
+      else if (ch === " ") rx += "\\s+";
+      else rx += ch.replace(/[.*+?^${}()|[\]\\\/-]/g, "\\$&");
+    }
+    return `title:${quote("~^" + rx + "$")}`;
+  }
+
+  /**
+   * Calibre search clauses for an exact, case-insensitive title match.
+   * calibre's "=" match is exact about quote characters, and its regex match ("~") is several times
+   * slower, so titles with quotes get two "=" variants instead: all straight quotes, and typographic
+   * quotes (’ inside words, ‘ “ opening, ’ ” closing), plus all apostrophes as ’.
+   * Not found: titles mixing straight and curly quotes, or using ` as an apostrophe.
+   */
+  function titleClauses(title) {
+    title = cleanTitle(title);
+    // "=" queries starting with "." are hierarchical matches in calibre (db/search.py), so use the regex.
+    if (title.startsWith(".")) return [titleRegexClause(title)];
+    const exact = (t) => `title:${quote("=" + t)}`;
+    if (!QUOTE_CHARS.test(title)) return [exact(title)];
+
+    const straight = title.replace(/[\u2018\u2019`]/g, "'").replace(/[\u201c\u201d]/g, '"');
+    const opening = (i) => i === 0 || /[\s([{\u2014\u2013-]/.test(straight[i - 1]);
+    const curly = [...straight].map((ch, i) => {
+      if (ch === "'") return opening(i) ? "\u2018" : "\u2019";
+      if (ch === '"') return opening(i) ? "\u201c" : "\u201d";
+      return ch;
+    }).join("");
+    // Also all apostrophes as ’, for elisions at the start of a word like "’Twas".
+    const elided = curly.replace(/\u2018/g, "\u2019");
+    return [...new Set([exact(straight), exact(curly), exact(elided), exact(title)])];
+  }
+
+  const CHUNK = 25; // at most this many books per calibre query
+  const MAX_QUERY = 6000; // max URL-encoded query length; calibre rejects request lines over ~8 KB
+  const PARALLEL = 4; // concurrent calibre queries
+
+  async function runLimited(tasks, limit) {
+    const results = [];
+    let next = 0;
+    const worker = async () => {
+      while (next < tasks.length) {
+        const i = next++;
+        results[i] = await tasks[i]();
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, worker));
+    return results;
+  }
+
+  /** All title candidates of an info: its title plus any `altTitles`. */
+  function titles(info) {
+    return [info.title, ...(info.altTitles ?? [])].filter(Boolean);
+  }
+
+  function identifierMatch(info, book) {
+    const ids = book.identifiers ?? {};
+    if (info.isbn && ids.isbn && ids.isbn.replace(/-/g, "") === info.isbn) return true;
+    for (const [type, value] of Object.entries(info.ids ?? {})) {
+      if (ids[type] === value) return true;
+    }
+    return Boolean(ids.url && info.urls.includes(ids.url));
+  }
+
+  /**
+   * Find books in all calibre libraries, batched: one search per library and chunk.
+   * Returns a Map from each info to a list of { library, book, how, confident }.
+   *  - identifier (ISBN / URL) matches are confident.
+   *  - exact title matches are confident if an author or the publisher also matches,
+   *    otherwise they are reported as "title only".
+   */
+  function clausesFor(info) {
+    const clauses = [];
+    if (info.isbn) clauses.push(`identifiers:${quote("=isbn:" + info.isbn)}`);
+    for (const url of info.urls) clauses.push(`identifiers:${quote("=url:" + url)}`);
+    for (const [type, value] of Object.entries(info.ids ?? {})) {
+      clauses.push(`identifiers:${quote(`=${type}:${value}`)}`);
+    }
+    for (const title of titles(info)) clauses.push(...titleClauses(title));
+    return clauses;
+  }
+
+  /** Split infos into chunks whose combined query stays under CHUNK books and MAX_QUERY characters. */
+  function chunkQueries(infos) {
+    const chunks = [];
+    let current;
+    for (const info of infos) {
+      const clauses = clausesFor(info);
+      const length = clauses.reduce((n, c) => n + encodeURIComponent(c + " or ").length, 0);
+      if (!current || current.infos.length >= CHUNK || current.length + length > MAX_QUERY) {
+        current = { infos: [], clauses: new Set(), length: 0 };
+        chunks.push(current);
+      }
+      current.infos.push(info);
+      for (const c of clauses) current.clauses.add(c);
+      current.length += length;
+    }
+    return chunks;
+  }
+
+  async function findBooks(infos) {
+    const results = new Map(infos.map((info) => [info, []]));
+    const chunks = chunkQueries(infos);
+    const tasks = [];
+    for (const library of await libraries()) {
+      for (const { infos: chunk, clauses } of chunks) {
+        tasks.push(async () => {
+          const ids = await search(library.id, [...clauses].join(" or "));
+          return { library, chunk, books: await bookMetadata(library.id, ids) };
+        });
+      }
+    }
+
+    for (const { library, chunk, books } of await runLimited(tasks, PARALLEL)) {
+      for (const info of chunk) {
+        const wanted = new Set(titles(info).map(norm));
+        const people = new Set([...info.authors, info.publisher].filter(Boolean).map(norm));
+        for (const book of books) {
+          if (identifierMatch(info, book)) {
+            results.get(info).push({ library, book, how: "identifier", confident: true });
+          } else if (wanted.has(norm(book.title))) {
+            const bookPeople = [...(book.authors ?? []), book.publisher].filter(Boolean).map(norm);
+            const personMatch = bookPeople.some((p) => people.has(p));
+            results.get(info).push({
+              library, book, how: personMatch ? "title + author" : "title only", confident: personMatch,
+            });
+          }
+        }
+      }
+    }
+    return results;
+  }
+
+  // ---------- Sites ----------
+  //
+  // Each site has:
+  //   matches()      -> whether the site handles the current page
+  //   bookPage()     -> { info, heading? } for a single-book page, or null.
+  //                     Without a heading the badge floats until a matching h1/h2 appears.
+  //   listings(root) -> [{ info, anchor }] for listing entries; the badge goes after `anchor`.
+  //                     Called repeatedly; anchors already badged are skipped by the caller.
+  // An info is { title, authors: [], publisher, isbn, urls: [], ids?: { type: value } };
+  // `ids` are extra calibre identifiers to match, e.g. { goodreads: "123" }.
+  // `altTitles` are further titles to accept, e.g. without subtitle or series.
+
+  const smashwords = {
+    matches: () => location.hostname === "www.smashwords.com",
+
+    urls(id) {
+      // URL identifiers as stored by e.g. FanFicFare or manual entry.
+      return id ? [
+        `https://www.smashwords.com/books/view/${id}`,
+        `https://www.smashwords.com/books/${id}`,
+        `http://www.smashwords.com/books/view/${id}`,
+      ] : [];
+    },
+
+    /** Book page: read info from the JSON-LD / OpenGraph data (the visible page is rendered by React). */
+    bookPage() {
+      let book;
+      for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+        try {
+          const data = JSON.parse(script.textContent);
+          const entity = data.mainEntity ?? data;
+          const types = [].concat(entity["@type"] ?? []);
+          if (types.includes("Book")) { book = entity; break; }
+        } catch { /* ignore malformed blocks */ }
+      }
+      const meta = (p) => document.querySelector(`meta[property="${p}"]`)?.content;
+
+      const title = book?.name ?? (meta("og:type") === "books.book" ? meta("og:title") : null);
+      if (!title) return null;
+
+      const authors = [].concat(book?.author ?? []).map((a) => (typeof a === "string" ? a : a.name)).filter(Boolean);
+      const publisher = typeof book?.publisher === "string" ? book.publisher : book?.publisher?.name;
+      const isbn = book?.isbn ?? meta("books:isbn");
+      const id = location.pathname.match(/\/books\/(?:view\/)?(\d+)/)?.[1];
+
+      return { info: { title, authors, publisher, isbn, urls: this.urls(id) } };
+    },
+
+    /** Search results, author profiles, shelves: `.library-book` blocks. */
+    listings(root) {
+      const entries = [];
+      for (const entry of root.querySelectorAll(".library-book")) {
+        const titleLink = entry.querySelector("a.library-title");
+        const title = titleLink?.textContent.trim();
+        if (!title) continue;
+        const authors = [...entry.querySelectorAll('.library-by-line a[href*="/profile/view/"]')]
+          .map((a) => a.textContent.trim()).filter(Boolean);
+        // The publisher is the profile link in the subnote ("Originally Published: ... by <a>GNP</a>").
+        const publisher = entry.querySelector('.subnote a[href*="/profile/view/"]')?.textContent.trim();
+        const id = titleLink.href.match(/\/books\/(?:view\/)?(\d+)/)?.[1];
+        entries.push({ info: { title, authors, publisher, isbn: null, urls: this.urls(id) }, anchor: titleLink });
+      }
+      return entries;
+    },
+  };
+
+  const a1adultebooks = {
+    matches: () => /(^|\.)a1adultebooks\.com$/.test(location.hostname),
+    PUBLISHER: "Fiction4All", // everything on the site is published by Fiction4All
+
+    bookId(href) {
+      try {
+        return new URL(href, location.href).pathname.match(/^\/ebooks\/b(\d+)/)?.[1] ?? null;
+      } catch {
+        return null;
+      }
+    },
+
+    urls(href) {
+      const path = new URL(href, location.href).pathname;
+      return [`https://a1adultebooks.com${path}`, `https://www.a1adultebooks.com${path}`];
+    },
+
+    info(title, author, href) {
+      return {
+        title: title.trim(),
+        authors: author ? [author.trim()] : [],
+        publisher: this.PUBLISHER,
+        isbn: null,
+        urls: this.urls(href),
+      };
+    },
+
+    /** Book page (/ebooks/b<id>-<slug>.htm): <h1>Title</h1><h2>by Author</h2>. */
+    bookPage() {
+      if (!this.bookId(location.href)) return null;
+      const heading = document.querySelector("h1");
+      const title = heading?.textContent.trim();
+      if (!title) return null;
+      const byLine = [...document.querySelectorAll("h2")].map((h) => h.textContent.trim()).find((t) => /^by\s/i.test(t));
+      const author = byLine?.replace(/^by\s+/i, "");
+      return { info: this.info(title, author, location.href), heading };
+    },
+
+    listings(root) {
+      const entries = [];
+      for (const link of root.querySelectorAll('a[href*="/ebooks/b"]')) {
+        if (!this.bookId(link.getAttribute("href"))) continue;
+
+        if (link.querySelector("img")) {
+          // Cover card: <td> <b>Title</b> <b>(Author)</b> <a href=book><img></a> ...
+          const card = link.closest("td");
+          if (!card) continue;
+          const bolds = [...card.querySelectorAll("b")]
+            .filter((b) => b.compareDocumentPosition(link) & Node.DOCUMENT_POSITION_FOLLOWING);
+          const authorIndex = bolds.findLastIndex((b) => /^\(.*\)$/.test(b.textContent.trim()));
+          const titleEl = bolds[authorIndex - 1];
+          if (authorIndex < 1 || !titleEl.textContent.trim()) continue;
+          const author = bolds[authorIndex].textContent.trim().slice(1, -1);
+          entries.push({ info: this.info(titleEl.textContent, author, link.href), anchor: titleEl });
+        } else {
+          // Text link: "Title (Author)" or "Title - Author".
+          const text = link.textContent.replace(/\s+/g, " ").trim();
+          const m = text.match(/^(.+?)\s*\(([^()]+)\)$/) ?? text.match(/^(.+) - (.+)$/);
+          if (!m) continue;
+          entries.push({ info: this.info(m[1], m[2], link.href), anchor: link });
+        }
+      }
+      return entries;
+    },
+  };
+
+  const goodreads = {
+    matches: () => location.hostname === "www.goodreads.com",
+
+    bookId(href) {
+      try {
+        return new URL(href, location.href).pathname.match(/^\/book\/show\/(\d+)/)?.[1] ?? null;
+      } catch {
+        return null;
+      }
+    },
+
+    info(title, authors, id, isbn = null) {
+      return {
+        // Lists append the series, e.g. "Title (Talistaun, #1)"; calibre keeps that in the series field.
+        title: title.replace(/\s+/g, " ").trim().replace(/\s*\([^()]*#\s*[\d.]+(?:\s*[-–]\s*[\d.]+)?\)$/, ""),
+        authors,
+        publisher: null,
+        isbn,
+        urls: id ? [`https://www.goodreads.com/book/show/${id}`] : [],
+        ids: id ? { goodreads: id } : {},
+      };
+    },
+
+    /** Book page: JSON-LD has title, authors and ISBN; <h1 data-testid="bookTitle"> takes the badge. */
+    bookPage() {
+      const id = this.bookId(location.href);
+      if (!id) return null;
+      let book;
+      for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+        try {
+          const data = JSON.parse(script.textContent);
+          if ([].concat(data["@type"] ?? []).includes("Book")) { book = data; break; }
+        } catch { /* ignore malformed blocks */ }
+      }
+      const heading = document.querySelector('h1[data-testid="bookTitle"]');
+      const title = book?.name ?? heading?.textContent;
+      if (!title) return null;
+      const authors = [].concat(book?.author ?? []).map((a) => (typeof a === "string" ? a : a.name)).filter(Boolean);
+      const info = this.info(title, authors, id, book?.isbn ?? null);
+      return heading ? { info, heading } : { info };
+    },
+
+    listings(root) {
+      const entries = [];
+
+      // Newer React pages (e.g. search): book-item-title / book-item-contributors; the series is separate.
+      for (const link of root.querySelectorAll('[data-testid="book-item-title"] a[href*="/book/show/"]')) {
+        const id = this.bookId(link.getAttribute("href"));
+        const title = link.textContent.trim();
+        if (!id || !title) continue;
+        const item = link.closest('[data-testid="book-item-content"]') ?? link.parentElement.parentElement;
+        const authors = [...item.querySelectorAll('[data-testid="book-item-contributors"] [data-testid="name"]')]
+          .map((a) => a.textContent.replace(/\s+/g, " ").trim()).filter(Boolean);
+        entries.push({ info: this.info(title, authors, id), anchor: link });
+      }
+
+      // Classic pages (author book lists, lists, shelves): rows with a.bookTitle and a.authorName links.
+      for (const link of root.querySelectorAll("a.bookTitle")) {
+        const id = this.bookId(link.getAttribute("href"));
+        const title = link.textContent.trim();
+        if (!id || !title) continue;
+        const row = link.closest("tr, .elementList, .bookalike") ?? link.parentElement;
+        const authors = [...row.querySelectorAll("a.authorName")]
+          .map((a) => a.textContent.replace(/\s+/g, " ").trim()).filter(Boolean);
+        entries.push({ info: this.info(title, authors, id), anchor: link });
+      }
+      return entries;
+    },
+  };
+
+  const amazon = {
+    matches: () => /^www\.amazon\.(ca|com|co\.uk|com\.au)$/.test(location.hostname),
+
+    asin(href) {
+      try {
+        return new URL(href, location.href).pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:[/?]|$)/)?.[1] ?? null;
+      } catch {
+        return null;
+      }
+    },
+
+    /**
+     * Amazon titles carry subtitles and series, e.g.
+     * "The Master's Maid: A Billionaire, BDSM, Erotic Romance (Bought by the Billionaire Book 1)".
+     * Calibre usually has only part of that, so also accept the title without trailing "(...)"
+     * groups and the main title before ":" or a dash.
+     */
+    info(fullTitle, authors, asin) {
+      const full = fullTitle.replace(/\s+/g, " ").trim().replace(/^Sponsored Ad\s*[–—-]\s*/i, "");
+      let bare = full;
+      for (let prev; prev !== bare;) {
+        prev = bare;
+        bare = bare.replace(/\s*\((?:[^()]|\([^()]*\))*\)$/, "").trim();
+      }
+      const main = bare.split(/\s*(?::|\s[—–]\s)\s*/)[0].trim();
+      const trim = (t) => t.replace(/[\s:;,.–—-]+$/, "");
+      return {
+        title: full,
+        altTitles: [...new Set([trim(bare), trim(main)])].filter((t) => t && t !== full),
+        authors,
+        publisher: null,
+        isbn: null,
+        urls: [],
+        // ASIN as stored from Kindle files (mobi-asin) or by calibre's Amazon metadata source.
+        // calibre's Amazon source uses "amazon" for amazon.com and "amazon_<ca|uk|au>" for the others.
+        ids: asin ? { "mobi-asin": asin, [this.identifierType()]: asin } : {},
+      };
+    },
+
+    identifierType() {
+      const tld = location.hostname.split(".").pop();
+      return tld === "com" ? "amazon" : `amazon_${tld}`;
+    },
+
+    /** "A and B" / "A , B , et al." -> ["A", "B"] */
+    splitAuthors(text) {
+      return text.split(/\s*,\s*|\s+and\s+|\s+&\s+/).map((a) => a.trim())
+        .filter((a) => a && !/^et al\.?$/i.test(a));
+    },
+
+    /** Product page: #productTitle, byline authors, ASIN from the URL. */
+    bookPage() {
+      const asin = this.asin(location.href) ?? document.querySelector("input#ASIN")?.value;
+      const heading = document.querySelector("#productTitle");
+      const title = heading?.textContent.trim();
+      if (!asin || !title) return null;
+      const authors = [...document.querySelectorAll("#bylineInfo .author a")]
+        .map((a) => a.textContent.trim()).filter((a) => a && !/^(follow|visit)/i.test(a));
+      return { info: this.info(title, authors, asin), heading: heading.closest("h1") ?? heading };
+    },
+
+    /** Search results: s-search-result cards with an h2 title link and a "by ..." row. */
+    listings(root) {
+      const entries = [];
+      for (const card of root.querySelectorAll('[data-component-type="s-search-result"][data-asin]')) {
+        const asin = card.dataset.asin;
+        const h2 = card.querySelector("h2");
+        const title = h2?.getAttribute("aria-label") ?? h2?.textContent.trim();
+        if (!asin || !title) continue;
+        const by = [...card.querySelectorAll("span")].find((el) => el.textContent.trim() === "by");
+        const byText = by ? by.parentElement.textContent.split("|")[0].trim().replace(/^by\s+/, "") : "";
+        entries.push({ info: this.info(title, this.splitAuthors(byText), asin), anchor: h2.closest("a") ?? h2 });
+      }
+      return entries;
+    },
+  };
+
+  const SITES = [smashwords, a1adultebooks, goodreads, amazon];
+
+  // ---------- UI ----------
+
+  GM_addStyle(`
+    .calibre-checker {
+      display: inline-flex; align-items: center; gap: .35em;
+      font: 600 14px/1.4 system-ui, sans-serif; vertical-align: middle;
+      margin-left: .5em; padding: .15em .6em; border-radius: 1em;
+      color: #fff !important; background: #777; text-decoration: none !important;
+      white-space: nowrap;
+    }
+    .calibre-checker.compact { font-size: 12px; padding: 0 .5em; }
+    .calibre-checker[data-state="found"] { background: #2e7d32; }
+    .calibre-checker[data-state="maybe"] { background: #ef6c00; }
+    .calibre-checker[data-state="missing"] { background: #c62828; }
+    .calibre-checker[data-state="error"] { background: #555; }
+    .calibre-checker.floating {
+      position: fixed; top: 12px; right: 12px; z-index: 2147483647;
+      box-shadow: 0 2px 8px rgba(0,0,0,.3);
+    }
+  `);
+
+  function makeBadge(compact = false) {
+    const badge = document.createElement("a");
+    badge.className = "calibre-checker" + (compact ? " compact" : "");
+    badge.target = "_blank";
+    badge.rel = "noopener";
+    badge.textContent = compact ? "…" : "calibre: checking…";
+    return badge;
+  }
+
+  /** Float the badge until a heading with the book's title appears (for pages rendered by JavaScript). */
+  function placeBadgeWhenRendered(badge, title) {
+    const wanted = norm(title);
+    const findHeading = () => [...document.querySelectorAll("h1, h2")]
+      .find((h) => !h.closest(".calibre-checker") && norm(h.textContent).startsWith(wanted.slice(0, 30)));
+
+    const heading = findHeading();
+    if (heading) { heading.append(badge); return; }
+
+    badge.classList.add("floating");
+    document.body.append(badge);
+    const observer = new MutationObserver(() => {
+      const h = findHeading();
+      if (h) {
+        badge.classList.remove("floating");
+        h.append(badge);
+        observer.disconnect();
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    setTimeout(() => observer.disconnect(), 15000);
+  }
+
+  function showResults(badge, results) {
+    const compact = badge.classList.contains("compact");
+    const describe = (r) => {
+      const authors = (r.book.authors ?? []).join(" & ");
+      const formats = (r.book.formats ?? []).join(", ").toUpperCase();
+      return `${r.book.title} — ${authors} [${formats}] (${r.library.name}; matched by ${r.how})`;
+    };
+    const confident = results.filter((r) => r.confident);
+    const best = confident[0] ?? results[0];
+
+    if (!best) {
+      badge.dataset.state = "missing";
+      badge.textContent = compact ? "✗" : "✗ not in calibre";
+      badge.title = `Not in calibre (${settings.server})`;
+      badge.removeAttribute("href");
+      return;
+    }
+    const count = results.length > 1 ? ` (${results.length})` : "";
+    badge.dataset.state = confident.length ? "found" : "maybe";
+    if (compact) {
+      badge.textContent = (confident.length ? "✓" : "?") + count;
+    } else {
+      badge.textContent = confident.length ? `✓ in calibre${count}` : "? title match in calibre";
+    }
+    badge.title = results.map(describe).join("\n");
+    badge.href = bookUrl(best.library.id, best.book.id);
+  }
+
+  function showError(badge, e) {
+    badge.dataset.state = "error";
+    badge.textContent = badge.classList.contains("compact") ? "!" : "calibre: error";
+    badge.title = String(e.message ?? e);
+  }
+
+  /** Look up a batch of { info, badge } and update their badges. */
+  async function check(items) {
+    if (!items.length) return;
+    try {
+      const results = await findBooks(items.map((item) => item.info));
+      for (const { info, badge } of items) showResults(badge, results.get(info));
+    } catch (e) {
+      console.error("[calibre-checker]", e);
+      for (const { badge } of items) showError(badge, e);
+    }
+  }
+
+  // ---------- Main ----------
+
+  const site = SITES.find((s) => s.matches());
+  if (!site) return;
+
+  const page = site.bookPage();
+  if (page) {
+    const badge = makeBadge();
+    if (page.heading) page.heading.append(badge);
+    else placeBadgeWhenRendered(badge, page.info.title);
+    check([{ info: page.info, badge }]);
+  }
+
+  /**
+   * Badge every new listing entry; listings may be rendered or extended later, so keep watching.
+   * If a page re-render drops a badge but keeps the entry, the same badge is put back (no new lookup).
+   */
+  const badges = new WeakMap();
+  const scan = () => {
+    const items = [];
+    for (const { info, anchor } of site.listings(document)) {
+      if (anchor.closest(".calibre-checker")) continue;
+      const existing = badges.get(anchor);
+      if (existing) {
+        if (!existing.isConnected) anchor.after(existing);
+        continue;
+      }
+      const badge = makeBadge(true);
+      badges.set(anchor, badge);
+      anchor.after(badge);
+      items.push({ info, badge });
+    }
+    check(items);
+  };
+  scan();
+  let timer;
+  new MutationObserver(() => {
+    clearTimeout(timer);
+    timer = setTimeout(scan, 300);
+  }).observe(document.body, { childList: true, subtree: true });
+})();
