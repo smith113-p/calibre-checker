@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Calibre Checker
 // @namespace    calibre-checker
-// @version      0.6.0
+// @version      0.7.0
 // @description  Shows whether books on the current page are already in your calibre library (via the calibre content server).
 // @match        https://www.smashwords.com/books/*
 // @match        https://www.smashwords.com/profile/view/*
@@ -13,6 +13,8 @@
 // @match        https://www.amazon.com/*
 // @match        https://www.amazon.co.uk/*
 // @match        https://www.amazon.com.au/*
+// @match        https://storiesonline.net/*
+// @match        https://www.storiesonline.net/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -189,7 +191,18 @@
     for (const [type, value] of Object.entries(info.ids ?? {})) {
       if (ids[type] === value) return true;
     }
-    return Boolean(ids.url && info.urls.includes(ids.url));
+    if (!ids.url) return false;
+    return info.urls.includes(ids.url) || Boolean(info.urlId && urlIdRegex(info.urlId).test(ids.url));
+  }
+
+  /** Regex source for a urlId ({ pattern, id }), or for several ids sharing the pattern. */
+  function urlIdSource(pattern, ids) {
+    const alternatives = ids.map((id) => id.replace(/[.*+?^${}()|[\]\\\/-]/g, "\\$&"));
+    return "^" + pattern.replace("{id}", `(?:${alternatives.join("|")})`);
+  }
+
+  function urlIdRegex({ pattern, id }) {
+    return new RegExp(urlIdSource(pattern, [id]), "i");
   }
 
   /**
@@ -210,20 +223,42 @@
     return clauses;
   }
 
-  /** Split infos into chunks whose combined query stays under CHUNK books and MAX_QUERY characters. */
+  /**
+   * Split infos into chunks whose combined query stays under CHUNK books and MAX_QUERY characters.
+   * The urlIds of a chunk become one regex clause per pattern, e.g.
+   * identifiers:"=url:~^https?://storiesonline\.net/[sn]/(?:1|2|3)(?:[/?#]|$)": one regex clause per
+   * batch is cheap (~80 ms on 7,700 books), one per book would be slow (see titleClauses).
+   */
   function chunkQueries(infos) {
     const chunks = [];
     let current;
     for (const info of infos) {
       const clauses = clausesFor(info);
-      const length = clauses.reduce((n, c) => n + encodeURIComponent(c + " or ").length, 0);
+      let length = clauses.reduce((n, c) => n + encodeURIComponent(c + " or ").length, 0);
+      if (info.urlId) {
+        // The id, plus the pattern the first time this chunk sees it.
+        length += encodeURIComponent(info.urlId.id + "|").length;
+        if (!current?.urlIds.has(info.urlId.pattern)) {
+          length += encodeURIComponent(`identifiers:"=url:~^${info.urlId.pattern}" or `).length + 20;
+        }
+      }
       if (!current || current.infos.length >= CHUNK || current.length + length > MAX_QUERY) {
-        current = { infos: [], clauses: new Set(), length: 0 };
+        current = { infos: [], clauses: new Set(), urlIds: new Map(), length: 0 };
         chunks.push(current);
       }
       current.infos.push(info);
       for (const c of clauses) current.clauses.add(c);
+      if (info.urlId) {
+        const { pattern, id } = info.urlId;
+        if (!current.urlIds.has(pattern)) current.urlIds.set(pattern, new Set());
+        current.urlIds.get(pattern).add(id);
+      }
       current.length += length;
+    }
+    for (const chunk of chunks) {
+      for (const [pattern, ids] of chunk.urlIds) {
+        chunk.clauses.add(`identifiers:${quote("=url:~" + urlIdSource(pattern, [...ids]))}`);
+      }
     }
     return chunks;
   }
@@ -265,13 +300,17 @@
   //
   // Each site has:
   //   matches()      -> whether the site handles the current page
-  //   bookPage()     -> { info, heading? } for a single-book page, or null.
-  //                     Without a heading the badge floats until a matching h1/h2 appears.
+  //   bookPage()     -> { info, heading?, after? } for a single-book page, or null. The badge goes
+  //                     into `heading`, or right after `after`; without either it floats until
+  //                     a matching h1/h2 appears.
   //   listings(root) -> [{ info, anchor }] for listing entries; the badge goes after `anchor`.
   //                     Called repeatedly; anchors already badged are skipped by the caller.
   // An info is { title, authors: [], publisher, isbn, urls: [], ids?: { type: value } };
   // `ids` are extra calibre identifiers to match, e.g. { goodreads: "123" }.
   // `altTitles` are further titles to accept, e.g. without subtitle or series.
+  // `urlId` is { pattern, id }: a URL identifier matching the regex `pattern` with "{id}" replaced
+  // by `id`, for sites whose URLs end in a slug that can change, e.g. storiesonline.net.
+  // The pattern must be valid in both JavaScript and calibre (Python regex module) syntax.
 
   const smashwords = {
     matches: () => location.hostname === "www.smashwords.com",
@@ -540,7 +579,77 @@
     },
   };
 
-  const SITES = [smashwords, a1adultebooks, goodreads, amazon];
+  const storiesonline = {
+    matches: () => /^(www\.)?storiesonline\.net$/.test(location.hostname),
+    PUBLISHER: "storiesonline.net", // as set by FanFicFare
+    // FanFicFare stores the URL it was given: /s/<id>/<slug> or /n/<id>/<slug>, and the slug changes
+    // when the title does, so match by story id.
+    URL_PATTERN: "https?://(?:www\\.)?storiesonline\\.net/[sn]/{id}(?:[/?#]|$)",
+
+    /** Story id of a story link (/s/<id>/<slug>, /n/<id>/<slug>), not of a chapter link. */
+    storyId(href) {
+      try {
+        return new URL(href, location.href).pathname.match(/^\/[sn]\/(\d+)(?:\/[^/]*)?\/?$/)?.[1] ?? null;
+      } catch {
+        return null;
+      }
+    },
+
+    info(title, authors, id) {
+      return {
+        title: title.replace(/\s+/g, " ").trim(),
+        authors,
+        publisher: this.PUBLISHER,
+        isbn: null,
+        urls: [],
+        urlId: { pattern: this.URL_PATTERN, id },
+      };
+    },
+
+    /**
+     * Story preview and chapter pages (/s/<id>/<slug>[/<chapter>]). The <h1> is visually hidden
+     * under the cover, so the badge goes after the story link in the breadcrumb, which is visible.
+     */
+    bookPage() {
+      const id = location.pathname.match(/^\/[sn]\/(\d+)(?:\/|$)/)?.[1];
+      const link = document.querySelector('.bread a[rel="bookmark"]');
+      if (!id || !link) return null;
+      const authors = [...document.querySelectorAll('.bread a[rel="author"]')]
+        .map((a) => a.textContent.trim()).filter(Boolean);
+      return { info: this.info(link.textContent, authors, id), after: link };
+    },
+
+    /**
+     * Home page, search results, new stories, author pages, ...: "<a story>Title</a> by <a author>",
+     * in h3.sname or .res-item blocks.
+     */
+    listings(root) {
+      const entries = [];
+      for (const link of root.querySelectorAll('a[href^="/s/"], a[href^="/n/"]')) {
+        const id = this.storyId(link.getAttribute("href"));
+        const title = link.textContent.trim();
+        if (!id || !title || link.closest("nav, .bread, #index-list")) continue;
+
+        const authors = [];
+        const next = (node) => {
+          do node = node.nextSibling; while (node?.classList?.contains("calibre-checker"));
+          return node;
+        };
+        const by = next(link);
+        const authorLink = by && next(by);
+        if (by?.nodeType === Node.TEXT_NODE && /^\s*by\s*$/.test(by.textContent)
+            && authorLink?.matches?.('a[href^="/a/"]')) {
+          authors.push(authorLink.textContent.trim());
+        } else if (!link.closest("h3.sname, .res-item")) {
+          continue; // some other link to a story, e.g. in a blog post
+        }
+        entries.push({ info: this.info(title, authors, id), anchor: link });
+      }
+      return entries;
+    },
+  };
+
+  const SITES = [smashwords, a1adultebooks, goodreads, amazon, storiesonline];
 
   // ---------- UI ----------
 
@@ -650,6 +759,7 @@
   if (page) {
     const badge = makeBadge();
     if (page.heading) page.heading.append(badge);
+    else if (page.after) page.after.after(badge);
     else placeBadgeWhenRendered(badge, page.info.title);
     check([{ info: page.info, badge }]);
   }

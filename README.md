@@ -41,6 +41,21 @@ calibre library, by querying the calibre content server (default
   before the first ":" or dash are tried as well.
 - Author store pages (`/stores/…/author/…`) are not supported yet.
 
+**Storiesonline** (storiesonline.net)
+
+- Story pages (`/s/<id>/…` and `/n/<id>/…`, preview and chapters): a badge
+  after the story title in the breadcrumb bar. The page's own title heading is
+  hidden under the cover image.
+- Listings with "Title by Author" entries: the home page, quick search
+  results, new stories and updated serials, author pages. A small badge after
+  each title.
+- Matches the `url` identifier as FanFicFare stores it, by story id: links
+  use `/s/<id>/<slug>` or `/n/<id>/<slug>`, and the slug changes with the
+  title, so `https://storiesonline.net/s/23445/anything` and
+  `…/n/23445/…` both count. FanFicFare sets the publisher to
+  `storiesonline.net`, so a title match with that publisher is green too.
+  All ids in a batch go into a single regex clause, which keeps it fast.
+
 Listing lookups are batched, with one calibre query per library for up to 25
 books, run a few at a time. Batches are also kept under 6000 characters,
 because calibre's server rejects request lines over 8 KB. Entries added after
@@ -61,7 +76,8 @@ set from the userscript manager's menu.
 
 ## Matching
 
-1. Identifier: `isbn:<isbn>` or `url:<the book's URL on the site>`. Green.
+1. Identifier: `isbn:<isbn>` or `url:<the book's URL on the site>` (on
+   Storiesonline, any URL with the story's id). Green.
 2. Exact title (case-insensitive, whitespace collapsed, straight and curly
    quotes treated as the same, see below), and an author **or** the publisher matches one
    of the book's calibre authors or its publisher. Green. The publisher counts
