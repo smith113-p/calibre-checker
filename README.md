@@ -65,10 +65,18 @@ calibre library, by querying the calibre content server (default
   have no author ("Title (E-book)"), so their author is All These Roadworks.
   "Apophenia as Sastri Vera" counts as both names. Products that are not
   e-books, like subscriptions, get no badge.
-- The publisher is All These Roadworks. Titles with a subtitle, like "Born
-  To Breed – Stories of Impregnation" or "Poster Girls and Other Stories of
-  …", are also tried without it. The `url` identifier is matched with and
-  without the trailing slash.
+- The publisher is All These Roadworks. The `url` identifier is matched with
+  and without the trailing slash.
+- Title spellings tried, for example for "Born To Breed – Stories of
+  Impregnation": the title as shown, with " - " for the dash ("Born To Breed
+  - Stories of Impregnation"), and without the subtitle ("Born To Breed").
+  "Lessons In Lust and Other Stories of …" is also tried as "Lessons In Lust
+  - Stories of …" and "Lessons In Lust".
+- The main title also matches calibre titles that add a subtitle after a
+  dash or colon: the shop's "Sir" finds "Sir - An Erotic Novella of A.I.
+  Enslavement", "Tomboy" finds "Tomboy: ATR Edition", and "Pleasure Toy –
+  Isobel's Collar" finds "Pleasure Toy: Isobel's Collar". These go into one
+  regex clause per batch (`prefixTitles`), which is cheap.
 
 Listing lookups are batched, with one calibre query per library for up to 25
 books, run a few at a time. Batches are also kept under 6000 characters,

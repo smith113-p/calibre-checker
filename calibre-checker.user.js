@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Calibre Checker
 // @namespace    calibre-checker
-// @version      0.8.0
+// @version      0.8.1
 // @description  Shows whether books on the current page are already in your calibre library (via the calibre content server).
 // @match        https://www.smashwords.com/books/*
 // @match        https://www.smashwords.com/profile/view/*
@@ -129,16 +129,36 @@
 
   const QUOTE_CHARS = /['\u2018\u2019`"\u201c\u201d]/;
 
-  /** Regex clause for an exact title, any kind of quotes, any whitespace. Slow in calibre: avoid. */
-  function titleRegexClause(title) {
+  /** Regex source for a title: any kind of quotes, any whitespace. */
+  function titleRegexSource(title) {
     let rx = "";
-    for (const ch of title) {
+    for (const ch of cleanTitle(title)) {
       if (/['\u2018\u2019`]/.test(ch)) rx += "['\u2018\u2019`]";
       else if (/["\u201c\u201d]/.test(ch)) rx += '["\u201c\u201d]';
       else if (ch === " ") rx += "\\s+";
       else rx += ch.replace(/[.*+?^${}()|[\]\\\/-]/g, "\\$&");
     }
-    return `title:${quote("~^" + rx + "$")}`;
+    return rx;
+  }
+
+  /** Regex clause for an exact title. Slow in calibre: avoid. */
+  function titleRegexClause(title) {
+    return `title:${quote("~^" + titleRegexSource(title) + "$")}`;
+  }
+
+  /** What may follow a prefix title in calibre: a subtitle after a dash or colon. */
+  const SUBTITLE_SOURCE = "\\s*(?:[-\u2013\u2014]|:)\\s";
+  const SUBTITLE = new RegExp("^" + SUBTITLE_SOURCE);
+
+  /** Regex clause for titles starting with one of `prefixes` followed by a subtitle. */
+  function prefixClause(prefixes) {
+    return `title:${quote("~^(?:" + prefixes.map(titleRegexSource).join("|") + ")" + SUBTITLE_SOURCE)}`;
+  }
+
+  /** Whether a calibre title is one of `prefixes` (normalized) followed by a subtitle. */
+  function prefixMatch(prefixes, bookTitle) {
+    const t = norm(bookTitle);
+    return prefixes.some((p) => t.startsWith(p) && SUBTITLE.test(t.slice(p.length)));
   }
 
   /**
@@ -229,6 +249,7 @@
 
   /**
    * Split infos into chunks whose combined query stays under CHUNK books and MAX_QUERY characters.
+   * The prefixTitles of a chunk become one regex clause (see prefixClause), cheap like the urlIds one.
    * The urlIds of a chunk become one regex clause per pattern, e.g.
    * identifiers:"=url:~^https?://storiesonline\.net/[sn]/(?:1|2|3)(?:[/?#]|$)": one regex clause per
    * batch is cheap (~80 ms on 7,700 books), one per book would be slow (see titleClauses).
@@ -246,8 +267,10 @@
           length += encodeURIComponent(`identifiers:"=url:~^${info.urlId.pattern}" or `).length + 20;
         }
       }
+      for (const p of info.prefixTitles ?? []) length += encodeURIComponent(titleRegexSource(p) + "|").length;
+      if (info.prefixTitles?.length) length += 60; // the rest of the prefix clause, if it is the first
       if (!current || current.infos.length >= CHUNK || current.length + length > MAX_QUERY) {
-        current = { infos: [], clauses: new Set(), urlIds: new Map(), length: 0 };
+        current = { infos: [], clauses: new Set(), urlIds: new Map(), prefixes: new Set(), length: 0 };
         chunks.push(current);
       }
       current.infos.push(info);
@@ -257,9 +280,11 @@
         if (!current.urlIds.has(pattern)) current.urlIds.set(pattern, new Set());
         current.urlIds.get(pattern).add(id);
       }
+      for (const p of info.prefixTitles ?? []) current.prefixes.add(p);
       current.length += length;
     }
     for (const chunk of chunks) {
+      if (chunk.prefixes.size) chunk.clauses.add(prefixClause([...chunk.prefixes]));
       for (const [pattern, ids] of chunk.urlIds) {
         chunk.clauses.add(`identifiers:${quote("=url:~" + urlIdSource(pattern, [...ids]))}`);
       }
@@ -283,15 +308,20 @@
     for (const { library, chunk, books } of await runLimited(tasks, PARALLEL)) {
       for (const info of chunk) {
         const wanted = new Set(titles(info).map(norm));
+        const prefixes = (info.prefixTitles ?? []).map(norm);
         const people = new Set([...info.authors, info.publisher].filter(Boolean).map(norm));
         for (const book of books) {
           if (identifierMatch(info, book)) {
             results.get(info).push({ library, book, how: "identifier", confident: true });
-          } else if (wanted.has(norm(book.title))) {
+            continue;
+          }
+          const how = wanted.has(norm(book.title)) ? "title"
+            : prefixMatch(prefixes, book.title) ? "title + subtitle" : null;
+          if (how) {
             const bookPeople = [...(book.authors ?? []), book.publisher].filter(Boolean).map(norm);
             const personMatch = bookPeople.some((p) => people.has(p));
             results.get(info).push({
-              library, book, how: personMatch ? "title + author" : "title only", confident: personMatch,
+              library, book, how: personMatch ? `${how} + author` : `${how} only`, confident: personMatch,
             });
           }
         }
@@ -312,6 +342,7 @@
   // An info is { title, authors: [], publisher, isbn, urls: [], ids?: { type: value } };
   // `ids` are extra calibre identifiers to match, e.g. { goodreads: "123" }.
   // `altTitles` are further titles to accept, e.g. without subtitle or series.
+  // `prefixTitles` are titles that may be followed in calibre by a subtitle, after " - ", " – " or ":".
   // `urlId` is { pattern, id }: a URL identifier matching the regex `pattern` with "{id}" replaced
   // by `id`, for sites whose URLs end in a slug that can change, e.g. storiesonline.net.
   // The pattern must be valid in both JavaScript and calibre (Python regex module) syntax.
@@ -664,6 +695,10 @@
      * "Title (Author – E-books)" for bundles. Anything else (subscriptions, donations) is not a book.
      * Titles often carry a subtitle after a dash, e.g. "Born To Breed – Stories of Impregnation";
      * the part before it is tried too, as for "Poster Girls and Other Stories of Hypnotic Bimbofication".
+     * calibre copies of these books often spell the dash as " - " ("Born to Breed - Stories of
+     * Impregnation", "Lessons in Lust - Stories of Classroom Erotica"), so that is tried as well.
+     * Some have a subtitle the shop leaves out ("Sir" is "Sir - An Erotic Novella of A.I. Enslavement"),
+     * or a colon instead of the dash ("Pleasure Toy: Isobel's Collar"): the main title is a prefix title.
      */
     info(name, href) {
       const m = name.replace(/\s+/g, " ").trim().match(/^(.+?)\s*\((?:(.+?)\s*[–—-]\s*)?E-books?\)$/i);
@@ -672,6 +707,7 @@
       // "Apophenia as Sastri Vera": a pen name; accept both.
       const authors = m[2] ? m[2].split(/\s+as\s+/).reverse() : [this.PUBLISHER];
       const main = title.split(/\s+[–—-]\s+|\s+and Other Stories\b/i)[0];
+      const hyphenated = title.replace(/\s+[–—]\s+/g, " - ").replace(/\s+and Other Stories\b/i, " - Stories");
       let url;
       try {
         url = new URL(href, location.href);
@@ -682,7 +718,8 @@
       if (!path.startsWith("/product/")) return null;
       return {
         title,
-        altTitles: main !== title ? [main] : [],
+        altTitles: [...new Set([hyphenated, main])].filter((t) => t !== title),
+        prefixTitles: [main],
         authors,
         publisher: this.PUBLISHER,
         isbn: null,
