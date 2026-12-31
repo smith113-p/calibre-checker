@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Calibre Checker
 // @namespace    calibre-checker
-// @version      0.7.1
+// @version      0.7.2
 // @description  Shows whether books on the current page are already in your calibre library (via the calibre content server).
 // @match        https://www.smashwords.com/books/*
 // @match        https://www.smashwords.com/profile/view/*
@@ -23,6 +23,8 @@
 // @connect      desktop
 // @connect      *
 // @run-at       document-idle
+// @updateURL    https://raw.githubusercontent.com/smith113-p/calibre-checker/main/calibre-checker.user.js
+// @downloadURL  https://raw.githubusercontent.com/smith113-p/calibre-checker/main/calibre-checker.user.js
 // ==/UserScript==
 
 (function () {

@@ -67,9 +67,14 @@ To add a site, add an object to `SITES` with `matches()`, `bookPage()` and
 
 ## Install
 
-Open `calibre-checker.user.js` in Tampermonkey or Violentmonkey (or paste it
-into a new script). Allow the cross-origin request to your calibre host when
-asked.
+With Tampermonkey or Violentmonkey installed, open
+<https://raw.githubusercontent.com/smith113-p/calibre-checker/main/calibre-checker.user.js>
+and confirm the install. Allow the cross-origin request to your calibre host
+when asked.
+
+The script updates itself from that URL: the userscript manager checks it
+periodically and installs a new version when `@version` goes up. So bump
+`@version` with every change pushed to `main`.
 
 Server URL and an optional login (if the server runs with `--enable-auth`) are
 set from the userscript manager's menu.
