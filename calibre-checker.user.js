@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Calibre Checker
 // @namespace    calibre-checker
-// @version      0.7.2
+// @version      0.8.0
 // @description  Shows whether books on the current page are already in your calibre library (via the calibre content server).
 // @match        https://www.smashwords.com/books/*
 // @match        https://www.smashwords.com/profile/view/*
@@ -15,6 +15,8 @@
 // @match        https://www.amazon.com.au/*
 // @match        https://storiesonline.net/*
 // @match        https://www.storiesonline.net/*
+// @match        https://alltheseroadworks.com/*
+// @match        https://www.alltheseroadworks.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -653,7 +655,62 @@
     },
   };
 
-  const SITES = [smashwords, a1adultebooks, goodreads, amazon, storiesonline];
+  const alltheseroadworks = {
+    matches: () => /^(www\.)?alltheseroadworks\.com$/.test(location.hostname),
+    PUBLISHER: "All These Roadworks",
+
+    /**
+     * Product names: "Title (Author – E-book)", "Title (E-book)" for the site's own releases,
+     * "Title (Author – E-books)" for bundles. Anything else (subscriptions, donations) is not a book.
+     * Titles often carry a subtitle after a dash, e.g. "Born To Breed – Stories of Impregnation";
+     * the part before it is tried too, as for "Poster Girls and Other Stories of Hypnotic Bimbofication".
+     */
+    info(name, href) {
+      const m = name.replace(/\s+/g, " ").trim().match(/^(.+?)\s*\((?:(.+?)\s*[–—-]\s*)?E-books?\)$/i);
+      if (!m) return null;
+      const title = m[1];
+      // "Apophenia as Sastri Vera": a pen name; accept both.
+      const authors = m[2] ? m[2].split(/\s+as\s+/).reverse() : [this.PUBLISHER];
+      const main = title.split(/\s+[–—-]\s+|\s+and Other Stories\b/i)[0];
+      let url;
+      try {
+        url = new URL(href, location.href);
+      } catch {
+        return null;
+      }
+      const path = url.pathname.replace(/\/?$/, "/");
+      if (!path.startsWith("/product/")) return null;
+      return {
+        title,
+        altTitles: main !== title ? [main] : [],
+        authors,
+        publisher: this.PUBLISHER,
+        isbn: null,
+        urls: [`https://alltheseroadworks.com${path}`, `https://alltheseroadworks.com${path.slice(0, -1)}`],
+      };
+    },
+
+    /** Product page (/product/<slug>/): <h1 class="entry-title">. */
+    bookPage() {
+      if (!document.body.classList.contains("single-product")) return null;
+      const heading = document.querySelector("h1.entry-title, h1.product_title");
+      const info = heading && this.info(heading.textContent, location.href);
+      return info ? { info, heading } : null;
+    },
+
+    /** Shop, category and tag pages, related products: WooCommerce product cards. */
+    listings(root) {
+      const entries = [];
+      for (const title of root.querySelectorAll("li.product .woocommerce-loop-product__title")) {
+        const link = title.closest("a") ?? title.closest("li.product").querySelector('a[href*="/product/"]');
+        const info = link && this.info(title.textContent, link.href);
+        if (info) entries.push({ info, anchor: title });
+      }
+      return entries;
+    },
+  };
+
+  const SITES = [smashwords, a1adultebooks, goodreads, amazon, storiesonline, alltheseroadworks];
 
   // ---------- UI ----------
 

@@ -56,6 +56,20 @@ calibre library, by querying the calibre content server (default
   `storiesonline.net`, so a title match with that publisher is green too.
   All ids in a batch go into a single regex clause, which keeps it fast.
 
+**All These Roadworks** (alltheseroadworks.com)
+
+- Product pages (`/product/<slug>/`): a badge in the title heading.
+- Product cards on the shop, category and tag pages, and related products: a
+  small badge under each title.
+- Product names look like "Title (Author – E-book)". The site's own releases
+  have no author ("Title (E-book)"), so their author is All These Roadworks.
+  "Apophenia as Sastri Vera" counts as both names. Products that are not
+  e-books, like subscriptions, get no badge.
+- The publisher is All These Roadworks. Titles with a subtitle, like "Born
+  To Breed – Stories of Impregnation" or "Poster Girls and Other Stories of
+  …", are also tried without it. The `url` identifier is matched with and
+  without the trailing slash.
+
 Listing lookups are batched, with one calibre query per library for up to 25
 books, run a few at a time. Batches are also kept under 6000 characters,
 because calibre's server rejects request lines over 8 KB. Entries added after
