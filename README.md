@@ -86,7 +86,8 @@ calibre library, by querying the calibre content server (default
   small badge after each title.
 - Matches the `url` identifier as FanFicFare stores it,
   `https://mcstories.com/<Story>/index.html`, also with `http://` or `www.`.
-  FanFicFare sets the publisher to `mcstories.com`. Titles that mcstories
+  FanFicFare sets the publisher to `mcstories.com`, but since every story
+  from there has it, it does not count as a match. Titles that mcstories
   suffixes with the author, like "Oblivious (All These Roadworks)", are also
   tried without it. Category pages list no authors, so title matches there
   are only orange.
@@ -98,9 +99,32 @@ calibre library, by querying the calibre content server (default
 - Story cards: home page, stories, search, tags, author pages. A small badge
   after each title.
 - Matches the `url` identifier as FanFicFare stores it,
-  `https://readonlymind.com/@<user>/<Story>/`. FanFicFare sets the publisher
-  to `readonlymind.com`. Authors count by display name or by username, since
-  calibre may have either ("Nadia Nightside" or "nadia_nightside").
+  `https://readonlymind.com/@<user>/<Story>/`. The publisher
+  (`readonlymind.com`) does not count, as on MCStories. Authors count by
+  display name or by username, since calibre may have either ("Nadia
+  Nightside" or "nadia_nightside").
+
+**Literotica** (www., german., tags. and search.literotica.com)
+
+- Story pages (`/s/<slug>`) and series pages (`/series/se/<id>`): a badge in
+  the title heading.
+- Every other story or series link with text, for example on author works
+  pages (`/authors/<name>/works/stories`), search results (`search.literotica.com`) and tag
+  pages (`tags.literotica.com/<tag>/`): a small
+  badge after it. The site's markup uses generated class names, so this goes
+  by link URLs only. The author is the page's on author pages, otherwise the
+  single author link next to the story link, if there is one. A series gets
+  one badge per page (its "View Full N Part Series" link gets none).
+- Matches the `url` identifier as FanFicFare stores it,
+  `https://www.literotica.com/s/<slug>` or `…/series/se/<id>`, also on
+  `german.literotica.com`. Series parts like "Title Ch. 01" (or German
+  "Teil", "Kapitel", "Folge", "Sequenz") are also tried
+  as "Title", and "Title 2 Ch. 01" or "Title II Ch. 01" also as "Title",
+  for series downloaded as one book. On a story page, the series the page
+  names as its own is also matched by its URL. The publisher
+  (`literotica.com`) does not count.
+- Literotica changes pages without reloading them; a story page reached that
+  way gets its badge only after a reload. Listings are picked up either way.
 
 Listing lookups are batched, with one calibre query per library for up to 25
 books, run a few at a time. Batches are also kept under 6000 characters,

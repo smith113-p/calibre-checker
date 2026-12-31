@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Calibre Checker
 // @namespace    calibre-checker
-// @version      0.9.0
+// @version      0.10.0
 // @description  Shows whether books on the current page are already in your calibre library (via the calibre content server).
 // @match        https://www.smashwords.com/books/*
 // @match        https://www.smashwords.com/profile/view/*
@@ -20,6 +20,12 @@
 // @match        https://mcstories.com/*
 // @match        https://www.mcstories.com/*
 // @match        https://readonlymind.com/*
+// @match        https://www.literotica.com/*
+// @match        https://literotica.com/*
+// @match        https://german.literotica.com/*
+// @match        https://tags.literotica.com/*
+// @match        https://*.tags.literotica.com/*
+// @match        https://search.literotica.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -752,7 +758,6 @@
 
   const mcstories = {
     matches: () => /^(www\.)?mcstories\.com$/.test(location.hostname),
-    PUBLISHER: "mcstories.com", // as set by FanFicFare
     NOT_STORIES: new Set(["Authors", "Titles", "Tags", "ReadersPicks", "cdn-cgi"]),
 
     /** Story directory of a story or chapter link (/<Dir>/index.html, /<Dir>/<Dir>2.html). */
@@ -775,7 +780,8 @@
         title,
         altTitles: bare !== title ? [bare] : [],
         authors,
-        publisher: this.PUBLISHER,
+        // FanFicFare sets the publisher to mcstories.com, but every story there has it: no evidence.
+        publisher: null,
         isbn: null,
         // FanFicFare stores the story index; older downloads used http and www.
         urls: ["https://mcstories.com", "http://mcstories.com", "https://www.mcstories.com", "http://www.mcstories.com"]
@@ -821,7 +827,6 @@
 
   const readonlymind = {
     matches: () => /^(www\.)?readonlymind\.com$/.test(location.hostname),
-    PUBLISHER: "readonlymind.com", // as set by FanFicFare
 
     /** { user, slug } of a story link (/@user/Slug/) or, with `chapters`, a chapter link (/@user/Slug/2/). */
     story(href, chapters = false) {
@@ -851,7 +856,7 @@
       return {
         title: title.replace(/\s+/g, " ").trim(),
         authors,
-        publisher: this.PUBLISHER,
+        publisher: null, // readonlymind.com in FanFicFare downloads, shared by all of them
         isbn: null,
         urls: [`https://readonlymind.com${path}`, `https://readonlymind.com${path.slice(0, -1)}`],
       };
@@ -881,7 +886,109 @@
     },
   };
 
-  const SITES = [smashwords, a1adultebooks, goodreads, amazon, storiesonline, alltheseroadworks, mcstories, readonlymind];
+  /**
+   * Literotica renders its pages with React and generated class names, so this goes by link URLs:
+   * stories are /s/<slug>, series /series/se/<id>, authors /authors/<name>.
+   */
+  const literotica = {
+    matches: () => /^((www|german|search)\.|([a-z-]+\.)?tags\.)?literotica\.com$/.test(location.hostname),
+    /** "/s/<slug>" or "/series/se/<id>" for a story or series link, else null. */
+    storyPath(href) {
+      try {
+        const url = new URL(href, location.href);
+        if (!/(^|\.)literotica\.com$/.test(url.hostname) || url.searchParams.has("page") || url.searchParams.has("dialog")) return null;
+        return url.pathname.match(/^\/(?:s\/[^/]+|series\/se\/[^/]+)(?=\/?$)/)?.[0] ?? null;
+      } catch {
+        return null;
+      }
+    },
+
+    /** Author whose pages these are (/authors/<name>/...), or null. */
+    pageAuthor() {
+      const name = location.pathname.match(/^\/authors\/([^/]+)/)?.[1];
+      return name ? decodeURIComponent(name) : null;
+    },
+
+    authorName(link) {
+      // Search results put "by" in the link: "by\u00a0Name".
+      return link.textContent.trim().replace(/^by\s+/i, "")
+        || decodeURIComponent(link.pathname.match(/^\/authors\/([^/]+)/)?.[1] ?? "");
+    },
+
+    info(title, authors, path) {
+      title = title.replace(/\s+/g, " ").trim();
+      // Series parts are "Title Ch. 01", "Title Pt. 02" (German: "Teil 02", "Kapitel 3", "Sequenz 8 bis 13");
+      // calibre may have the whole series as "Title".
+      const series = title.replace(/\s*[-–:,]?\s*\b(?:Ch|Pt|Chapter|Part|Teil|Kap|Kapitel|Folge|Sequenz)\.?\s*\d+\b.*$/i, "");
+      // ...and "Title 2 Ch. 01", "Title II Ch. 03" are books of a series calibre may have as "Title".
+      const saga = series !== title ? series.replace(/\s+(?:\d+|[IVX]+)$/, "") : series;
+      return {
+        title,
+        altTitles: [...new Set([series, saga])].filter((t) => t && t !== title),
+        authors,
+        publisher: null, // literotica.com in FanFicFare downloads, shared by all of them
+        isbn: null,
+        // FanFicFare stores the URL it was given; German stories are on german.literotica.com.
+        urls: ["https://www.literotica.com", "https://german.literotica.com", "https://literotica.com"]
+          .map((origin) => origin + path),
+      };
+    },
+
+    /** Story pages (/s/<slug>, also ?page=N) and series pages (/series/se/<id>): the badge goes into the <h1>. */
+    bookPage() {
+      const path = location.pathname.match(/^\/(?:s\/[^/]+|series\/se\/[^/]+)(?=\/?$)/)?.[0];
+      const heading = document.querySelector("h1");
+      if (!path || !heading?.textContent.trim()) return null;
+      // The author link closest after the heading, e.g. in the byline under it.
+      const author = [...document.querySelectorAll('a[href*="/authors/"]')]
+        .find((a) => heading.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING);
+      const authors = author ? [this.authorName(author)].filter(Boolean) : [];
+      const info = this.info(heading.textContent, authors, path);
+      // A series part names its series in the page's JSON-LD; calibre may have the whole series by its URL.
+      for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+        try {
+          const series = this.storyPath(JSON.parse(script.textContent)?.isPartOf?.url ?? "");
+          if (series) info.urls.push(...this.info("", [], series).urls);
+        } catch { /* not JSON */ }
+      }
+      return { info, heading };
+    },
+
+    /**
+     * Any story or series link with text: author works pages, search, tags, top lists, series parts.
+     * The author is the page's on author pages, else the one author link in the entry around the link.
+     */
+    listings(root) {
+      const pageAuthor = this.pageAuthor();
+      const current = location.pathname.replace(/\/$/, "");
+      const entries = [];
+      const seriesSeen = new Set();
+      for (const link of root.querySelectorAll('a[href*="/s/"], a[href*="/series/se/"]')) {
+        const path = this.storyPath(link.href);
+        const title = link.textContent.trim();
+        if (!path || !title || path === current || link.closest("h1, nav, .print-only, .calibre-checker")) continue;
+        // A series is linked again by "View Full 31 Part Series" under its parts; badge its title only.
+        // (A story may appear in several series lists, and each of those gets its badge.)
+        if (path.startsWith("/series/")) {
+          if (seriesSeen.has(path)) continue;
+          seriesSeen.add(path);
+        }
+        let authors = pageAuthor ? [pageAuthor] : [];
+        if (!pageAuthor) {
+          // Walk up a few levels to the smallest container with exactly one author.
+          for (let el = link.parentElement, i = 0; el && i < 5; el = el.parentElement, i++) {
+            const names = new Set([...el.querySelectorAll('a[href*="/authors/"]')].map((a) => this.authorName(a)));
+            if (names.size === 1) { authors = [...names].filter(Boolean); break; }
+            if (names.size > 1 || el.querySelectorAll('a[href*="/s/"], a[href*="/series/se/"]').length > 3) break;
+          }
+        }
+        entries.push({ info: this.info(title, authors, path), anchor: link });
+      }
+      return entries;
+    },
+  };
+
+  const SITES = [smashwords, a1adultebooks, goodreads, amazon, storiesonline, alltheseroadworks, mcstories, readonlymind, literotica];
 
   // ---------- UI ----------
 
