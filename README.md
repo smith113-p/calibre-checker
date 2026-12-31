@@ -9,7 +9,7 @@ calibre library, by querying the calibre content server (default
 **Smashwords**
 
 - Book pages (`/books/<id>`, `/books/view/<id>`): a badge next to the title.
-- Listings (search results, author profiles, category shelves): a small badge
+- Listings (search results, tag pages, author profiles, category shelves): a small badge
   after each title.
 
 **A1AdultEbooks**

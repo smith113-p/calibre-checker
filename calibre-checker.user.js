@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Calibre Checker
 // @namespace    calibre-checker
-// @version      0.7.0
+// @version      0.7.1
 // @description  Shows whether books on the current page are already in your calibre library (via the calibre content server).
 // @match        https://www.smashwords.com/books/*
 // @match        https://www.smashwords.com/profile/view/*
@@ -352,7 +352,9 @@
     listings(root) {
       const entries = [];
       for (const entry of root.querySelectorAll(".library-book")) {
-        const titleLink = entry.querySelector("a.library-title");
+        // Search results etc. have <a class="library-title">; tag pages have <span class="library-title"><a>.
+        const titleEl = entry.querySelector(".library-title");
+        const titleLink = titleEl?.matches("a") ? titleEl : titleEl?.querySelector('a[href*="/books/"]');
         const title = titleLink?.textContent.trim();
         if (!title) continue;
         const authors = [...entry.querySelectorAll('.library-by-line a[href*="/profile/view/"]')]
