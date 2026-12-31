@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Calibre Checker
 // @namespace    calibre-checker
-// @version      0.8.1
+// @version      0.9.0
 // @description  Shows whether books on the current page are already in your calibre library (via the calibre content server).
 // @match        https://www.smashwords.com/books/*
 // @match        https://www.smashwords.com/profile/view/*
@@ -17,6 +17,9 @@
 // @match        https://www.storiesonline.net/*
 // @match        https://alltheseroadworks.com/*
 // @match        https://www.alltheseroadworks.com/*
+// @match        https://mcstories.com/*
+// @match        https://www.mcstories.com/*
+// @match        https://readonlymind.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -747,7 +750,138 @@
     },
   };
 
-  const SITES = [smashwords, a1adultebooks, goodreads, amazon, storiesonline, alltheseroadworks];
+  const mcstories = {
+    matches: () => /^(www\.)?mcstories\.com$/.test(location.hostname),
+    PUBLISHER: "mcstories.com", // as set by FanFicFare
+    NOT_STORIES: new Set(["Authors", "Titles", "Tags", "ReadersPicks", "cdn-cgi"]),
+
+    /** Story directory of a story or chapter link (/<Dir>/index.html, /<Dir>/<Dir>2.html). */
+    storyDir(href) {
+      try {
+        const url = new URL(href, location.href);
+        if (url.hostname !== location.hostname) return null;
+        const dir = url.pathname.match(/^\/([^/]+)\/[^/]*\.html$/)?.[1];
+        return dir && !this.NOT_STORIES.has(dir) ? dir : null;
+      } catch {
+        return null;
+      }
+    },
+
+    info(title, authors, dir) {
+      title = title.replace(/\s+/g, " ").trim();
+      // Titles shared by several stories get the author appended: "Oblivious (All These Roadworks)".
+      const bare = title.replace(/\s*\(([^()]+)\)$/, (m, name) => (authors.includes(name) ? "" : m));
+      return {
+        title,
+        altTitles: bare !== title ? [bare] : [],
+        authors,
+        publisher: this.PUBLISHER,
+        isbn: null,
+        // FanFicFare stores the story index; older downloads used http and www.
+        urls: ["https://mcstories.com", "http://mcstories.com", "https://www.mcstories.com", "http://www.mcstories.com"]
+          .map((origin) => `${origin}/${dir}/index.html`),
+      };
+    },
+
+    /**
+     * Story index (/<Dir>/index.html) and chapter pages (/<Dir>/<Dir>2.html). Chapter pages show the
+     * title in capitals with the chapter, so the title comes from <title>: "Title (2 of 15)".
+     */
+    bookPage() {
+      const dir = this.storyDir(location.href);
+      const heading = document.querySelector("article#mcstories h3.title");
+      const title = document.title.replace(/\s*\(\d+ of \d+\)\s*$/, "").trim();
+      if (!dir || !heading || !title) return null;
+      const authors = [...document.querySelectorAll('meta[name="dcterms.creator"]')]
+        .map((m) => m.content.trim()).filter(Boolean);
+      return { info: this.info(title, authors, dir), heading };
+    },
+
+    /**
+     * Titles, categories, author pages, What's New, readers' picks: <a href="…/<Dir>/index.html">
+     * <cite>Title</cite></a>, with the author link in the same entry, or the author page's heading.
+     */
+    listings(root) {
+      const pageAuthor = document.querySelector("article#mcstories h3.title")?.textContent
+        .match(/^\s*Author:\s*(.+?)\s*$/)?.[1];
+      const entries = [];
+      for (const link of root.querySelectorAll('a[href$="index.html"]')) {
+        const cite = link.querySelector("cite");
+        const dir = cite && this.storyDir(link.getAttribute("href"));
+        if (!dir) continue;
+        const entry = link.closest("div.story, section.pick, tr, li, p");
+        const authors = [...(entry?.querySelectorAll('a[href*="Authors/"]') ?? [])]
+          .map((a) => a.textContent.trim()).filter(Boolean);
+        if (!authors.length && pageAuthor) authors.push(pageAuthor);
+        entries.push({ info: this.info(cite.textContent, authors, dir), anchor: link });
+      }
+      return entries;
+    },
+  };
+
+  const readonlymind = {
+    matches: () => /^(www\.)?readonlymind\.com$/.test(location.hostname),
+    PUBLISHER: "readonlymind.com", // as set by FanFicFare
+
+    /** { user, slug } of a story link (/@user/Slug/) or, with `chapters`, a chapter link (/@user/Slug/2/). */
+    story(href, chapters = false) {
+      try {
+        const url = new URL(href, location.href);
+        if (url.hostname !== location.hostname) return null;
+        const m = url.pathname.match(chapters ? /^\/@([^/]+)\/([^/]+)\/(?:\d+\/?)?$/ : /^\/@([^/]+)\/([^/]+)\/?$/);
+        return m && { user: m[1], slug: m[2] };
+      } catch {
+        return null;
+      }
+    },
+
+    /** Authors as display names plus usernames, since calibre has either ("Nadia Nightside", "nadia_nightside"). */
+    authors(links) {
+      const names = [];
+      for (const a of links) {
+        names.push(a.textContent.trim());
+        const user = a.getAttribute("href").match(/^\/@([^/]+)\/?$/)?.[1];
+        if (user) names.push(decodeURIComponent(user));
+      }
+      return [...new Set(names.filter(Boolean))];
+    },
+
+    info(title, authors, { user, slug }) {
+      const path = `/@${user}/${slug}/`;
+      return {
+        title: title.replace(/\s+/g, " ").trim(),
+        authors,
+        publisher: this.PUBLISHER,
+        isbn: null,
+        urls: [`https://readonlymind.com${path}`, `https://readonlymind.com${path.slice(0, -1)}`],
+      };
+    },
+
+    /** Story index and chapter pages: <h1>Title</h1> and <h3>by <a href="/@user/">Author</a></h3>. */
+    bookPage() {
+      const story = this.story(location.href, true);
+      const header = document.querySelector("#main-content article header");
+      const heading = header?.querySelector("h1");
+      if (!story || !heading?.textContent.trim()) return null;
+      const authors = this.authors(header.querySelectorAll('h3 a[href^="/@"]'));
+      return { info: this.info(heading.textContent, authors, story), heading };
+    },
+
+    /** Story cards: home page, stories, search, tags, author pages, what's new. */
+    listings(root) {
+      const entries = [];
+      for (const link of root.querySelectorAll('.story-card-title a[href^="/@"]')) {
+        const story = this.story(link.getAttribute("href"));
+        if (!story || !link.textContent.trim()) continue; // chapter cards on a story page
+        const card = link.closest(".story-card, .story-card-large") ?? link.parentElement.parentElement;
+        const authors = this.authors(card.querySelectorAll('.story-card-authors a[href^="/@"]'));
+        entries.push({ info: this.info(link.textContent, authors, story), anchor: link });
+      }
+      return entries;
+    },
+  };
+
+  const SITES = [smashwords, a1adultebooks, goodreads, amazon, storiesonline, alltheseroadworks, mcstories, readonlymind];
 
   // ---------- UI ----------
 

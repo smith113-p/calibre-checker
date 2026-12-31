@@ -78,6 +78,30 @@ calibre library, by querying the calibre content server (default
   Isobel's Collar" finds "Pleasure Toy: Isobel's Collar". These go into one
   regex clause per batch (`prefixTitles`), which is cheap.
 
+**MCStories** (mcstories.com)
+
+- Story pages (`/<Story>/index.html`) and chapter pages: a badge in the title
+  heading.
+- Listings: titles, categories, author pages, What's New, readers' picks. A
+  small badge after each title.
+- Matches the `url` identifier as FanFicFare stores it,
+  `https://mcstories.com/<Story>/index.html`, also with `http://` or `www.`.
+  FanFicFare sets the publisher to `mcstories.com`. Titles that mcstories
+  suffixes with the author, like "Oblivious (All These Roadworks)", are also
+  tried without it. Category pages list no authors, so title matches there
+  are only orange.
+
+**Read Only Mind** (readonlymind.com)
+
+- Story pages (`/@<user>/<Story>/`) and chapter pages: a badge in the title
+  heading.
+- Story cards: home page, stories, search, tags, author pages. A small badge
+  after each title.
+- Matches the `url` identifier as FanFicFare stores it,
+  `https://readonlymind.com/@<user>/<Story>/`. FanFicFare sets the publisher
+  to `readonlymind.com`. Authors count by display name or by username, since
+  calibre may have either ("Nadia Nightside" or "nadia_nightside").
+
 Listing lookups are batched, with one calibre query per library for up to 25
 books, run a few at a time. Batches are also kept under 6000 characters,
 because calibre's server rejects request lines over 8 KB. Entries added after
