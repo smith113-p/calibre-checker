@@ -159,11 +159,10 @@ set from the userscript manager's menu.
    because Smashwords books are often filed under the publisher name.
 3. Exact title only. Orange, meaning "probably".
 
-calibre's exact title search is strict about quote characters, and its regex
-search is several times slower. So a title with quotes is searched in a few
-exact spellings: all straight quotes, typographic quotes (’ inside words, ‘ “
-opening, ’ ” closing), and every apostrophe as ’. Titles that mix straight and
-curly quotes, or use ` as an apostrophe, are not found this way.
+calibre's exact title search is strict about quote characters, so a title with
+quotes is searched with a regex that accepts any kind of quotes (straight, curly
+or `) in each place. This needs a calibre version with the regex performance
+fix; on older versions regex searches are several times slower.
 
 Otherwise the badge is red (✗). On listings the badges are compact: ✓ / ? / ✗.
 Listing entries have no ISBN, so they match by URL or title only. Hover a

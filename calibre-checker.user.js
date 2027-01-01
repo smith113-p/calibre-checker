@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Calibre Checker
 // @namespace    calibre-checker
-// @version      0.10.0
+// @version      0.11.0
 // @description  Shows whether books on the current page are already in your calibre library (via the calibre content server).
 // @match        https://www.smashwords.com/books/*
 // @match        https://www.smashwords.com/profile/view/*
@@ -150,7 +150,7 @@
     return rx;
   }
 
-  /** Regex clause for an exact title. Slow in calibre: avoid. */
+  /** Regex clause for an exact title: any kind of quotes, any whitespace. */
   function titleRegexClause(title) {
     return `title:${quote("~^" + titleRegexSource(title) + "$")}`;
   }
@@ -171,29 +171,16 @@
   }
 
   /**
-   * Calibre search clauses for an exact, case-insensitive title match.
-   * calibre's "=" match is exact about quote characters, and its regex match ("~") is several times
-   * slower, so titles with quotes get two "=" variants instead: all straight quotes, and typographic
-   * quotes (’ inside words, ‘ “ opening, ’ ” closing), plus all apostrophes as ’.
-   * Not found: titles mixing straight and curly quotes, or using ` as an apostrophe.
+   * Calibre search clause for an exact, case-insensitive title match.
+   * calibre's "=" match is exact about quote characters, so titles with quotes use the regex match,
+   * which accepts any kind of quotes. It used to be several times slower than "=", but since the
+   * regex performance fix in calibre it costs about the same (~280 vs ~230 ms for 25 titles).
    */
   function titleClauses(title) {
     title = cleanTitle(title);
     // "=" queries starting with "." are hierarchical matches in calibre (db/search.py), so use the regex.
-    if (title.startsWith(".")) return [titleRegexClause(title)];
-    const exact = (t) => `title:${quote("=" + t)}`;
-    if (!QUOTE_CHARS.test(title)) return [exact(title)];
-
-    const straight = title.replace(/[\u2018\u2019`]/g, "'").replace(/[\u201c\u201d]/g, '"');
-    const opening = (i) => i === 0 || /[\s([{\u2014\u2013-]/.test(straight[i - 1]);
-    const curly = [...straight].map((ch, i) => {
-      if (ch === "'") return opening(i) ? "\u2018" : "\u2019";
-      if (ch === '"') return opening(i) ? "\u201c" : "\u201d";
-      return ch;
-    }).join("");
-    // Also all apostrophes as ’, for elisions at the start of a word like "’Twas".
-    const elided = curly.replace(/\u2018/g, "\u2019");
-    return [...new Set([exact(straight), exact(curly), exact(elided), exact(title)])];
+    if (title.startsWith(".") || QUOTE_CHARS.test(title)) return [titleRegexClause(title)];
+    return [`title:${quote("=" + title)}`];
   }
 
   const CHUNK = 25; // at most this many books per calibre query
@@ -261,7 +248,7 @@
    * The prefixTitles of a chunk become one regex clause (see prefixClause), cheap like the urlIds one.
    * The urlIds of a chunk become one regex clause per pattern, e.g.
    * identifiers:"=url:~^https?://storiesonline\.net/[sn]/(?:1|2|3)(?:[/?#]|$)": one regex clause per
-   * batch is cheap (~80 ms on 7,700 books), one per book would be slow (see titleClauses).
+   * batch is cheap (~80 ms on 7,700 books).
    */
   function chunkQueries(infos) {
     const chunks = [];
