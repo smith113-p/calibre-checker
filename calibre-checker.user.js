@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Calibre Checker
 // @namespace    calibre-checker
-// @version      0.11.0
+// @version      0.12.0
 // @description  Shows whether books on the current page are already in your calibre library (via the calibre content server).
 // @match        https://www.smashwords.com/books/*
 // @match        https://www.smashwords.com/profile/view/*
@@ -202,7 +202,35 @@
 
   /** All title candidates of an info: its title plus any `altTitles`. */
   function titles(info) {
-    return [info.title, ...(info.altTitles ?? [])].filter(Boolean);
+    return withNumeralVariants([info.title, ...(info.altTitles ?? [])]);
+  }
+
+  function prefixTitles(info) {
+    return withNumeralVariants(info.prefixTitles ?? []);
+  }
+
+  function withNumeralVariants(list) {
+    list = list.filter(Boolean);
+    return [...new Set([...list, ...list.map(numeralVariant).filter(Boolean)])];
+  }
+
+  const ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X",
+    "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX"];
+
+  /**
+   * The title with a sequel number swapped between Roman numerals and digits (1–20), e.g.
+   * "School for Torture II" <-> "School for Torture 2", or null. Only a number at the end of the
+   * title or before a subtitle (":" or a dash) counts, so "XXX Stories" or "2 Girls" stay as they are.
+   */
+  function numeralVariant(title) {
+    let changed = false;
+    const out = cleanTitle(title).replace(/(?<=\s)([IVX]+|\d+)(?=\s*(?:$|:|\s[-\u2013\u2014]\s))/g, (m) => {
+      const n = /\d/.test(m) ? Number(m) : ROMAN.indexOf(m) + 1;
+      if (n < 1 || n > ROMAN.length || String(n) !== m && ROMAN[n - 1] !== m) return m;
+      changed = true;
+      return /\d/.test(m) ? ROMAN[n - 1] : String(n);
+    });
+    return changed ? out : null;
   }
 
   function identifierMatch(info, book) {
@@ -263,8 +291,8 @@
           length += encodeURIComponent(`identifiers:"=url:~^${info.urlId.pattern}" or `).length + 20;
         }
       }
-      for (const p of info.prefixTitles ?? []) length += encodeURIComponent(titleRegexSource(p) + "|").length;
-      if (info.prefixTitles?.length) length += 60; // the rest of the prefix clause, if it is the first
+      for (const p of prefixTitles(info)) length += encodeURIComponent(titleRegexSource(p) + "|").length;
+      if (prefixTitles(info).length) length += 60; // the rest of the prefix clause, if it is the first
       if (!current || current.infos.length >= CHUNK || current.length + length > MAX_QUERY) {
         current = { infos: [], clauses: new Set(), urlIds: new Map(), prefixes: new Set(), length: 0 };
         chunks.push(current);
@@ -276,7 +304,7 @@
         if (!current.urlIds.has(pattern)) current.urlIds.set(pattern, new Set());
         current.urlIds.get(pattern).add(id);
       }
-      for (const p of info.prefixTitles ?? []) current.prefixes.add(p);
+      for (const p of prefixTitles(info)) current.prefixes.add(p);
       current.length += length;
     }
     for (const chunk of chunks) {
@@ -304,7 +332,7 @@
     for (const { library, chunk, books } of await runLimited(tasks, PARALLEL)) {
       for (const info of chunk) {
         const wanted = new Set(titles(info).map(norm));
-        const prefixes = (info.prefixTitles ?? []).map(norm);
+        const prefixes = prefixTitles(info).map(norm);
         const people = new Set([...info.authors, info.publisher].filter(Boolean).map(norm));
         for (const book of books) {
           if (identifierMatch(info, book)) {

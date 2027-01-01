@@ -164,6 +164,10 @@ quotes is searched with a regex that accepts any kind of quotes (straight, curly
 or `) in each place. This needs a calibre version with the regex performance
 fix; on older versions regex searches are several times slower.
 
+A sequel number at the end of a title, or before a subtitle, is also tried
+with Roman numerals swapped for digits and back (1–20), so "School for
+Torture II" also finds "School for Torture 2".
+
 Otherwise the badge is red (✗). On listings the badges are compact: ✓ / ? / ✗.
 Listing entries have no ISBN, so they match by URL or title only. Hover a
 badge to see the matches. Click it to open the book in the calibre web UI.
