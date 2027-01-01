@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Calibre Checker
 // @namespace    calibre-checker
-// @version      0.12.0
+// @version      0.13.0
 // @description  Shows whether books on the current page are already in your calibre library (via the calibre content server).
 // @match        https://www.smashwords.com/books/*
 // @match        https://www.smashwords.com/profile/view/*
@@ -205,8 +205,9 @@
     return withNumeralVariants([info.title, ...(info.altTitles ?? [])]);
   }
 
+  /** Titles that calibre may extend with a subtitle: every title, plus the site's extra prefixTitles. */
   function prefixTitles(info) {
-    return withNumeralVariants(info.prefixTitles ?? []);
+    return withNumeralVariants([info.title, ...(info.altTitles ?? []), ...(info.prefixTitles ?? [])]);
   }
 
   function withNumeralVariants(list) {
@@ -366,7 +367,8 @@
   // An info is { title, authors: [], publisher, isbn, urls: [], ids?: { type: value } };
   // `ids` are extra calibre identifiers to match, e.g. { goodreads: "123" }.
   // `altTitles` are further titles to accept, e.g. without subtitle or series.
-  // `prefixTitles` are titles that may be followed in calibre by a subtitle, after " - ", " – " or ":".
+  // Every title may be followed in calibre by a subtitle, after " - ", " – " or ":".
+  // `prefixTitles` are further titles that only match that way, e.g. a main title alone.
   // `urlId` is { pattern, id }: a URL identifier matching the regex `pattern` with "{id}" replaced
   // by `id`, for sites whose URLs end in a slug that can change, e.g. storiesonline.net.
   // The pattern must be valid in both JavaScript and calibre (Python regex module) syntax.

@@ -168,6 +168,11 @@ A sequel number at the end of a title, or before a subtitle, is also tried
 with Roman numerals swapped for digits and back (1–20), so "School for
 Torture II" also finds "School for Torture 2".
 
+Any title also matches a calibre title that adds a subtitle after a dash or
+colon, so "School for Torture II" finds "School for Torture 2: Return to Hell".
+With an author or publisher match this is green, otherwise orange. Short
+titles can match unrelated books this way ("Slave" finds "Slave: …").
+
 Otherwise the badge is red (✗). On listings the badges are compact: ✓ / ? / ✗.
 Listing entries have no ISBN, so they match by URL or title only. Hover a
 badge to see the matches. Click it to open the book in the calibre web UI.
